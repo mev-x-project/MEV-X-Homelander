@@ -81,10 +81,17 @@ contract PancakeTestRouter is PancakeSettlement, ILockCallback {
 	}
 }
 
+interface IWETH {
+	function deposit() external payable;
+	function withdraw(uint256 amount) external;
+}
+
 /// Stand-in for the MEV-X Executor on PancakeSwap Infinity. The route is abi.encode(Mode, PoolKey, zeroForOne, profit):
-/// swaps amountIn on the pool (inside the user's lock, as the real executor does) and pays `profit` of profitToken from
-/// its own balance to the recipient
-contract MockPancakeExecutor is PancakeSettlement {
+/// swaps amountIn on the pool inside the user's lock and pays `profit` of profitToken from its own balance to the
+/// recipient. The swap step follows the live executor (Callbacks.lockAcquired): swap, take the output (native is wrapped
+/// to WETH), then pay the input: native unwrapped from WETH with settle{value} (no sync first), or sync, transfer,
+/// settle(). `setCallout` makes the next route call a contract first (see MockUniV4Executor)
+contract MockPancakeExecutor {
 	enum Mode {
 		Execute,
 		NotExecuted,
@@ -92,9 +99,24 @@ contract MockPancakeExecutor is PancakeSettlement {
 		BurnGas
 	}
 
-	constructor(IVault vault_, ICLPoolManager manager_) PancakeSettlement(vault_, manager_) {}
+	IVault public immutable vault;
+	ICLPoolManager public immutable manager;
+	IWETH public immutable weth;
+	address public callout;
+	bytes public calloutData;
+
+	constructor(IVault vault_, ICLPoolManager manager_, IWETH weth_) {
+		vault = vault_;
+		manager = manager_;
+		weth = weth_;
+	}
 
 	receive() external payable {}
+
+	function setCallout(address target, bytes calldata data) external {
+		callout = target;
+		calloutData = data;
+	}
 
 	function executeRouteWithStatus(
 		bytes calldata encodedRoute,
@@ -110,18 +132,59 @@ contract MockPancakeExecutor is PancakeSettlement {
 			uint256 x;
 			while (gasleft() > 1000) x = uint256(keccak256(abi.encode(x)));
 		}
-		if (amountIn > 0) {
-			ICLPoolManager.SwapParams memory params = ICLPoolManager.SwapParams(
-				zeroForOne,
-				-int256(amountIn),
-				zeroForOne ? TickMath.MIN_SQRT_RATIO + 1 : TickMath.MAX_SQRT_RATIO - 1
-			);
-			_settleDeltas(key, manager.swap(key, params, ""), address(this), address(this));
+		if (callout != address(0)) {
+			address target = callout;
+			callout = address(0);
+			(bool ok, bytes memory ret) = target.call(calloutData);
+			if (!ok) {
+				assembly {
+					revert(add(ret, 32), mload(ret))
+				}
+			}
 		}
+		if (amountIn > 0) _swapStep(key, zeroForOne, amountIn);
 		if (profit > 0) {
 			if (profitToken == address(0)) payable(profitRecipient).transfer(profit);
 			else IERC20(profitToken).transfer(profitRecipient, profit);
 		}
 		return (true, 0);
+	}
+
+	function _swapStep(PoolKey memory key, bool zeroForOne, uint256 amountIn) private {
+		ICLPoolManager.SwapParams memory params = ICLPoolManager.SwapParams(
+			zeroForOne,
+			-int256(amountIn),
+			zeroForOne ? TickMath.MIN_SQRT_RATIO + 1 : TickMath.MAX_SQRT_RATIO - 1
+		);
+		BalanceDelta delta = manager.swap(key, params, "");
+		(Currency give, Currency receive_) = zeroForOne ? (key.currency0, key.currency1) : (key.currency1, key.currency0);
+		uint256 toGive = uint256(uint128(-(zeroForOne ? delta.amount0() : delta.amount1())));
+		uint256 toReceive = uint256(uint128(zeroForOne ? delta.amount1() : delta.amount0()));
+		vault.take(receive_, address(this), toReceive);
+		if (receive_.isNative()) weth.deposit{value: toReceive}();
+		if (give.isNative()) {
+			weth.withdraw(toGive);
+			vault.settle{value: toGive}();
+		} else {
+			vault.sync(give);
+			IERC20(Currency.unwrap(give)).transfer(address(vault), toGive);
+			vault.settle();
+		}
+	}
+}
+
+/// Third-party code that swaps on a pool as itself while the Vault is locked, paying from its own balance
+contract PancakeDirectSwapper is PancakeSettlement {
+	constructor(IVault vault_, ICLPoolManager manager_) PancakeSettlement(vault_, manager_) {}
+
+	receive() external payable {}
+
+	function swapNow(PoolKey calldata key, bool zeroForOne, uint256 amountIn) external {
+		ICLPoolManager.SwapParams memory params = ICLPoolManager.SwapParams(
+			zeroForOne,
+			-int256(amountIn),
+			zeroForOne ? TickMath.MIN_SQRT_RATIO + 1 : TickMath.MAX_SQRT_RATIO - 1
+		);
+		_settleDeltas(key, manager.swap(key, params, ""), address(this), address(this));
 	}
 }

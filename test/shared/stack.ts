@@ -61,8 +61,8 @@ export interface Dex {
 	hookName: string;
 	/// pool type the hook registers its pools with in the router (Constants.sol)
 	poolType: number;
-	/// test stack: pool manager (+ Vault), test router, mock executor
-	deployDex(deployer: HardhatEthersSigner): Promise<{manager: Contract; vault?: Contract; testRouter: Contract; executor: Contract}>;
+	/// test stack: pool manager (+ Vault), test router, mock executor (and the WETH it wraps native into)
+	deployDex(deployer: HardhatEthersSigner): Promise<{manager: Contract; vault?: Contract; testRouter: Contract; executor: Contract; weth: Contract}>;
 	/// salt for the factory (Uniswap V4 hooks carry their permissions in the address)
 	salt(factory: string, creationCode: string): string;
 	poolKey(stack: Stack, currency0: string, currency1: string, fee: number, tickSpacing: number): any;
@@ -75,7 +75,7 @@ export type Stack = Awaited<ReturnType<typeof deployStack>>;
 
 export async function deployStack(dex: Dex) {
 	const [deployer, alice, bob, carol, dave] = await ethers.getSigners();
-	const {manager, vault, testRouter, executor} = await dex.deployDex(deployer);
+	const {manager, vault, testRouter, executor, weth} = await dex.deployDex(deployer);
 	const mevxRouter: any = await (await ethers.getContractFactory('MockMevxRouter', deployer)).deploy();
 	const distributor: any = await (await ethers.getContractFactory('MockProfitDistributor', deployer)).deploy();
 	const factory: any = await (await ethers.getContractFactory('SingletonHookFactory', deployer)).deploy(deployer.address);
@@ -110,6 +110,9 @@ export async function deployStack(dex: Dex) {
 	}
 	await setBalance(await executor.getAddress(), 10n ** 24n);
 	for (const u of users) await setBalance(u.address, 10n ** 30n);
+	// native the executor pays into a pool comes out of WETH, as on chain
+	await (await (weth as any).deposit({value: 10n ** 24n})).wait();
+	await (await (weth as any).transfer(await executor.getAddress(), 10n ** 24n)).wait();
 
 	return {
 		dex,
@@ -122,6 +125,7 @@ export async function deployStack(dex: Dex) {
 		vault,
 		testRouter,
 		executor,
+		weth,
 		mevxRouter,
 		distributor,
 		factory,

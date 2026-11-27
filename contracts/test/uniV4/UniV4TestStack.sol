@@ -74,10 +74,18 @@ contract UniV4TestRouter is UniV4Settlement, IUnlockCallback {
 	}
 }
 
+interface IWETH {
+	function deposit() external payable;
+	function withdraw(uint256 amount) external;
+}
+
 /// Stand-in for the MEV-X Executor on Uniswap V4. The route is abi.encode(Mode, PoolKey, zeroForOne, profit): swaps
-/// amountIn on the pool (inside the user's unlock, as the real executor does) and pays `profit` of profitToken from its
-/// own balance to the recipient
-contract MockUniV4Executor is UniV4Settlement {
+/// amountIn on the pool inside the user's unlock and pays `profit` of profitToken from its own balance to the recipient.
+/// The swap step follows the live executor (Callbacks.unlockCallback): swap, take the output (native is wrapped to
+/// WETH), try settle(), sync the input currency, pay it (native unwrapped from WETH, then settle{value}), try settle().
+/// `setCallout` makes the next route call a contract first, standing for third-party code the route reaches (a token
+/// callback, a foreign hook on a route pool)
+contract MockUniV4Executor {
 	enum Mode {
 		Execute,
 		NotExecuted,
@@ -85,9 +93,22 @@ contract MockUniV4Executor is UniV4Settlement {
 		BurnGas
 	}
 
-	constructor(IPoolManager manager_) UniV4Settlement(manager_) {}
+	IPoolManager public immutable manager;
+	IWETH public immutable weth;
+	address public callout;
+	bytes public calloutData;
+
+	constructor(IPoolManager manager_, IWETH weth_) {
+		manager = manager_;
+		weth = weth_;
+	}
 
 	receive() external payable {}
+
+	function setCallout(address target, bytes calldata data) external {
+		callout = target;
+		calloutData = data;
+	}
 
 	function executeRouteWithStatus(
 		bytes calldata encodedRoute,
@@ -103,14 +124,52 @@ contract MockUniV4Executor is UniV4Settlement {
 			uint256 x;
 			while (gasleft() > 1000) x = uint256(keccak256(abi.encode(x)));
 		}
-		if (amountIn > 0) {
-			SwapParams memory params = SwapParams(zeroForOne, -int256(amountIn), zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1);
-			_settleDeltas(key, manager.swap(key, params, ""), address(this), address(this));
+		if (callout != address(0)) {
+			address target = callout;
+			callout = address(0);
+			(bool ok, bytes memory ret) = target.call(calloutData);
+			if (!ok) {
+				assembly {
+					revert(add(ret, 32), mload(ret))
+				}
+			}
 		}
+		if (amountIn > 0) _swapStep(key, zeroForOne, amountIn);
 		if (profit > 0) {
 			if (profitToken == address(0)) payable(profitRecipient).transfer(profit);
 			else IERC20(profitToken).transfer(profitRecipient, profit);
 		}
 		return (true, 0);
+	}
+
+	function _swapStep(PoolKey memory key, bool zeroForOne, uint256 amountIn) private {
+		SwapParams memory params = SwapParams(zeroForOne, -int256(amountIn), zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1);
+		BalanceDelta delta = manager.swap(key, params, "");
+		(Currency give, Currency receive_) = zeroForOne ? (key.currency0, key.currency1) : (key.currency1, key.currency0);
+		uint256 toGive = uint256(uint128(-(zeroForOne ? delta.amount0() : delta.amount1())));
+		uint256 toReceive = uint256(uint128(zeroForOne ? delta.amount1() : delta.amount0()));
+		manager.take(receive_, address(this), toReceive);
+		if (receive_.isAddressZero()) weth.deposit{value: toReceive}();
+		try manager.settle() {} catch {}
+		manager.sync(give);
+		if (give.isAddressZero()) {
+			weth.withdraw(toGive);
+			manager.settle{value: toGive}();
+		} else {
+			IERC20(Currency.unwrap(give)).transfer(address(manager), toGive);
+		}
+		try manager.settle() {} catch {}
+	}
+}
+
+/// Third-party code that swaps on a pool as itself while the pool manager is unlocked, paying from its own balance
+contract UniV4DirectSwapper is UniV4Settlement {
+	constructor(IPoolManager manager_) UniV4Settlement(manager_) {}
+
+	receive() external payable {}
+
+	function swapNow(PoolKey calldata key, bool zeroForOne, uint256 amountIn) external {
+		SwapParams memory params = SwapParams(zeroForOne, -int256(amountIn), zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1);
+		_settleDeltas(key, manager.swap(key, params, ""), address(this), address(this));
 	}
 }

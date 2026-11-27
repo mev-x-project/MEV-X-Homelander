@@ -22,8 +22,9 @@ export const uniV4: Dex = {
 	async deployDex(deployer) {
 		const manager: any = await (await ethers.getContractFactory('PoolManager', deployer)).deploy(deployer.address);
 		const testRouter: any = await (await ethers.getContractFactory('UniV4TestRouter', deployer)).deploy(manager);
-		const executor: any = await (await ethers.getContractFactory('MockUniV4Executor', deployer)).deploy(manager);
-		return {manager, testRouter, executor};
+		const weth: any = await (await ethers.getContractFactory('TestWETH', deployer)).deploy();
+		const executor: any = await (await ethers.getContractFactory('MockUniV4Executor', deployer)).deploy(manager, weth);
+		return {manager, testRouter, executor, weth};
 	},
 	salt: (factory, creationCode) => mineUniV4Salt(factory, creationCode),
 	poolKey: (s: Stack, currency0, currency1, fee, tickSpacing) => ({currency0, currency1, fee, tickSpacing, hooks: s.hook?.target}),
@@ -41,8 +42,9 @@ export const pancakeInfinity: Dex = {
 		const manager: any = await (await ethers.getContractFactory('CLPoolManager', deployer)).deploy(vault);
 		await (await vault.registerApp(manager)).wait();
 		const testRouter: any = await (await ethers.getContractFactory('PancakeTestRouter', deployer)).deploy(vault, manager);
-		const executor: any = await (await ethers.getContractFactory('MockPancakeExecutor', deployer)).deploy(vault, manager);
-		return {manager, vault, testRouter, executor};
+		const weth: any = await (await ethers.getContractFactory('TestWETH', deployer)).deploy();
+		const executor: any = await (await ethers.getContractFactory('MockPancakeExecutor', deployer)).deploy(vault, manager, weth);
+		return {manager, vault, testRouter, executor, weth};
 	},
 	salt: () => ethers.id('homelander.pancake.singleton.hook'),
 	poolKey: (s: Stack, currency0, currency1, fee, tickSpacing) => ({

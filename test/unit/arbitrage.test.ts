@@ -66,6 +66,30 @@ for (const dex of DEXES) {
 			expect(await s.mevxRouter.lastCheckZeroToOne()).to.equal(true);
 		});
 
+		it('a swap by third-party code inside the route starts its own backrun and hands the outer backrun its flag back', async () => {
+			const s = await setup();
+			const a = await createPool(s, 10);
+			const b = await createPool(s, 60); // static fee 3000
+			const c = await createPool(s, 200);
+			const swapper: any = s.vault
+				? await (await ethers.getContractFactory('PancakeDirectSwapper')).deploy(s.vault, s.manager)
+				: await (await ethers.getContractFactory('UniV4DirectSwapper')).deploy(s.manager);
+			for (const t of [s.token0, s.token1]) await (await t.mint(swapper.target, 10n ** 30n)).wait();
+			// the backrun of the user swap on A routes through B; before swapping, the route reaches third-party code that
+			// swaps on C, whose own (nested) backrun also routes through B
+			await armArbitrage(s, b, true, {profit: PROFIT});
+			await (await s.executor.setCallout(swapper.target, swapper.interface.encodeFunctionData('swapNow', [c.key, true, ONE / 100n]))).wait();
+			const r = await swap(s, a, true);
+			const swaps = events(s.manager, r, 'Swap').map((e) => [e.args.id, e.args.sender, e.args.fee]);
+			expect(swaps).to.deep.equal([
+				[a.poolId, s.testRouter.target, 500n],
+				[c.poolId, swapper.target, 10000n],
+				[b.poolId, s.executor.target, 0n], // nested backrun
+				[b.poolId, s.executor.target, 0n], // outer backrun, after the nested one ended
+			]);
+			expect(events(s.hook, r, 'ProfitShared').length).to.equal(2);
+		});
+
 		it('works in the other direction with the profit in currency1', async () => {
 			const s = await setup();
 			const token1 = await s.token1.getAddress();
